@@ -1,0 +1,185 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Runner side of FlashNucleus sampling: load-time setup, warmup, and the
+per-chunk call into the compiled sampler."""
+
+from __future__ import annotations
+
+from typing import Any, NamedTuple
+
+import torch
+
+from vllm_torchtpu.layers.adapter.sample import flash_nucleus as flash_nucleus_ops
+from vllm_torchtpu.layers.adapter.sample.flash_nucleus import (
+    FlashNucleusHead,
+    FlashNucleusMode,
+    FlashNucleusSample,
+)
+from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
+from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner import distributed_sampling
+from vllm_torchtpu.runner.distributed_sampling import VocabParallelSamplingConfig
+from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
+from vllm_torchtpu.utils import synchronize_tensors
+
+logger = init_logger(__name__)
+
+
+class FlashNucleusSampler(NamedTuple):
+    owner: torch.nn.Module
+    head: FlashNucleusHead
+
+
+def init(
+    model: torch.nn.Module,
+    *,
+    dp_lockstep: bool,
+    speculative: bool,
+    hidden_dtype: torch.dtype,
+) -> FlashNucleusSampler | None:
+    """Resolves the model's LM head for FlashNucleus and registers its ops.
+
+    Returns ``None``, after one warning that names the reason, when the model,
+    the parallelism or the head is not supported.
+    """
+    owner = distributed_sampling.resolve_head_owner(
+        model,
+        dp_lockstep,
+        speculative=speculative,
+        config=VocabParallelSamplingConfig.FLASH_NUCLEUS,
+    )
+    if owner is None:
+        return None
+    head = flash_nucleus_ops.resolve_head(owner, hidden_dtype)
+    if isinstance(head, FlashNucleusHead):
+        try:
+            flash_nucleus_ops.build_ops(head)
+            return FlashNucleusSampler(owner, head)
+        except NotImplementedError as error:
+            head = str(error)
+    logger.warning_once(
+        "Ignoring %s=%s for non-greedy sampling: %s. Falling back to full-logits "
+        "sampling.",
+        VOCAB_PARALLEL_SAMPLING_KEY,
+        VocabParallelSamplingConfig.FLASH_NUCLEUS.value,
+        head,
+    )
+    return None
+
+
+def _run(
+    runner: Any,
+    mode: FlashNucleusMode,
+    hidden_states: torch.Tensor,
+    generator: torch.Generator | None,
+    *,
+    temperatures: torch.Tensor,
+    top_k: torch.Tensor,
+    top_p: torch.Tensor,
+    need_rank: torch.Tensor,
+) -> FlashNucleusSample:
+    """Uploads one chunk's ``[rows]`` CPU sampling tensors, draws its
+    uniforms, and runs the compiled sampler of ``mode``."""
+    rows = hidden_states.shape[0]
+    u = torch.rand(
+        (rows, flash_nucleus_ops.rng_width(runner._flash_nucleus_head)),
+        dtype=torch.float32,
+        device=hidden_states.device,
+        generator=generator,
+    )
+    compiled = (
+        runner.sample_flash_nucleus_gumbel
+        if mode is FlashNucleusMode.GUMBEL
+        else runner.sample_flash_nucleus_candidates
+    )
+    return compiled(
+        hidden_states,
+        stage_h2d_upload(runner, temperatures),
+        stage_h2d_upload(runner, top_k),
+        stage_h2d_upload(runner, top_p),
+        u,
+        stage_h2d_upload(runner, need_rank),
+    )
+
+
+def precompile(runner: Any) -> None:
+    """Compiles both sampler variants for every request bucket."""
+    hidden_size = runner.model_config.get_hidden_size()
+    with runner._precompile_timed("flash_nucleus_sampling"):
+        # Unrotated: the graphs of a tensor-parallel head contain collectives,
+        # so every rank must warm the buckets in the same order.
+        for rows in runner.num_reqs_paddings:
+            hidden_states = torch.zeros(
+                (rows, hidden_size),
+                dtype=runner._hidden_states_dtype,
+                device=runner.device,
+            )
+            for mode in FlashNucleusMode:
+                # Greedy rows: the kernel always certifies them, so warmup
+                # does not run its slow exact fallback. The serving generator:
+                # torch.rand compiles a different program without one.
+                out = _run(
+                    runner,
+                    mode,
+                    hidden_states,
+                    runner._get_sampling_generator(),
+                    temperatures=torch.zeros(rows, dtype=torch.float32),
+                    top_k=torch.zeros(rows, dtype=torch.int32),
+                    top_p=torch.ones(rows, dtype=torch.float32),
+                    need_rank=torch.zeros(rows, dtype=torch.bool),
+                )
+                synchronize_tensors(out.token_ids)
+            logger.info("FlashNucleus sampling compiled for %d requests", rows)
+
+
+def sample_chunk(
+    runner: Any,
+    hidden_states: torch.Tensor,
+    mode: FlashNucleusMode,
+    start: int,
+    end: int,
+    generator: torch.Generator | None,
+) -> torch.Tensor:
+    """Samples requests ``[start, end)`` from their ``[rows, hidden]`` states.
+
+    Rows past ``end - start`` are bucket padding. They sample greedily, which
+    the kernel always certifies, so padding never triggers its exact fallback.
+
+    Returns:
+      ``[rows, 1]`` int64 token ids.
+    """
+    rows = hidden_states.shape[0]
+    active = end - start
+    input_batch = runner.input_batch
+    temperatures = torch.zeros(rows, dtype=torch.float32)
+    temperatures[:active] = input_batch.temperature_cpu_tensor[start:end]
+    top_k = torch.zeros(rows, dtype=torch.int32)
+    top_k[:active] = input_batch.top_k_cpu_tensor[start:end]
+    # InputBatch stores an unset top_k as the runner's vocabulary size, which
+    # need not be the LM head's.
+    top_k[top_k >= runner.vocab_size] = 0
+    top_p = torch.ones(rows, dtype=torch.float32)
+    top_p[:active] = input_batch.top_p_cpu_tensor[start:end]
+    need_rank = torch.zeros(rows, dtype=torch.bool)
+    out = _run(
+        runner,
+        mode,
+        hidden_states,
+        generator,
+        temperatures=temperatures,
+        top_k=top_k,
+        top_p=top_p,
+        need_rank=need_rank,
+    )
+    return out.token_ids

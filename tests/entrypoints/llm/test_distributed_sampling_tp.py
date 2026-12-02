@@ -11,23 +11,25 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""End-to-end TPU multichip test for vocabulary-parallel distributed sampling.
+"""End-to-end TPU tests for vocabulary-parallel sampling.
 
 Run with: pytest tests/entrypoints/llm/test_distributed_sampling_tp.py -v
 """
 
 import os
+from collections.abc import Callable
+from typing import Any
 
 import pytest
+import torch
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 
 from vllm_torchtpu.layers.adapter.sample.distributed_sampling import (
     DistributedSamplingMode,
 )
+from vllm_torchtpu.layers.adapter.sample.flash_nucleus import FlashNucleusMode
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
-
-pytestmark = pytest.mark.multichip
 
 MODEL_NAME = "Qwen/Qwen3-0.6B"
 
@@ -56,6 +58,7 @@ def _install_distributed_sampling_counters(worker):
     orig_dist = runner._sample_distributed
     orig_greedy = runner._greedy_top_tokens_this_step
     runner.dist_mode_counts = {}
+    runner.dist_compilations = 0
     runner.greedy_fast_steps = 0
 
     def counted_dist(
@@ -64,9 +67,14 @@ def _install_distributed_sampling_counters(worker):
         runner.dist_mode_counts[mode.value] = (
             runner.dist_mode_counts.get(mode.value, 0) + 1
         )
-        return orig_dist(
+        compilations = torch.tpu._get_cache_stats().num_compilations
+        tokens = orig_dist(
             sample_hidden_states, mode, cur_start_idx, cur_end_idx, sampling_generator
         )
+        runner.dist_compilations += (
+            torch.tpu._get_cache_stats().num_compilations - compilations
+        )
+        return tokens
 
     def counted_greedy():
         took = orig_greedy()
@@ -77,15 +85,22 @@ def _install_distributed_sampling_counters(worker):
     runner._greedy_top_tokens_this_step = counted_greedy
 
 
-def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatch):
+def _with_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    tensor_parallel_size: int,
+    sampling: str,
+    serve: Callable[[LLM], Any],
+) -> Any:
+    """Runs ``serve`` on an engine with ``tpu_vocab_parallel_sampling=sampling``
+    whose workers count the sampling path of every step."""
     num_chips = _get_local_tpu_chip_count()
-    if num_chips < 2:
-        pytest.skip(f"Distributed sampling TP test needs >= 2 chips, found {num_chips}")
+    if num_chips < tensor_parallel_size:
+        pytest.skip(f"Needs {tensor_parallel_size} chips, found {num_chips}")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
 
     # Save/restore TPU distributed bootstrap env vars mutated by TpuPlatform so
-    # this TP=2 test does not leak a 2-chip TORCH_TPU_TOPOLOGY into subsequent
-    # TP=8 tests running in the same pytest process.
+    # this test does not leak its TORCH_TPU_TOPOLOGY into subsequent tests
+    # running in the same pytest process.
     saved_env = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
     llm = None
     try:
@@ -96,13 +111,33 @@ def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatc
             max_num_batched_tokens=32,
             max_num_seqs=8,
             max_model_len=64,
-            tensor_parallel_size=2,
+            tensor_parallel_size=tensor_parallel_size,
             async_scheduling=True,
             gpu_memory_utilization=0.6,
             enforce_eager=False,
-            additional_config={VOCAB_PARALLEL_SAMPLING_KEY: "all"},
+            additional_config={VOCAB_PARALLEL_SAMPLING_KEY: sampling},
         )
         llm.collective_rpc(_install_distributed_sampling_counters)
+        return serve(llm)
+    finally:
+        if llm is not None:
+            del llm
+        cleanup_dist_env_and_memory()
+        for k, val in saved_env.items():
+            if val is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = val
+
+
+def _path_counts(worker) -> tuple[dict[str, int], int]:
+    runner = worker.model_runner
+    return dict(runner.dist_mode_counts), runner.greedy_fast_steps
+
+
+@pytest.mark.multichip
+def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatch):
+    def serve(llm):
         out_topk = llm.generate(
             ["Explain tensor parallelism in one sentence."],
             sampling_params=SamplingParams(
@@ -124,27 +159,100 @@ def test_distributed_sampling_tp_runs_topk_pure_temp_mixed_and_greedy(monkeypatc
             ["2 + 2 ="],
             sampling_params=SamplingParams(temperature=0.0, max_tokens=4),
         )
-        mode_counts = llm.collective_rpc(
-            lambda worker: worker.model_runner.dist_mode_counts
-        )
-        greedy_steps = llm.collective_rpc(
-            lambda worker: worker.model_runner.greedy_fast_steps
-        )
-    finally:
-        if llm is not None:
-            del llm
-        cleanup_dist_env_and_memory()
-        for k, val in saved_env.items():
-            if val is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = val
+        outputs = (out_topk, out_pure, out_mixed, out_greedy)
+        return outputs, llm.collective_rpc(_path_counts)[0]
 
-    for outs in (out_topk, out_pure, out_mixed, out_greedy):
+    outputs, (mode_counts, greedy_steps) = _with_engine(monkeypatch, 2, "all", serve)
+
+    for outs in outputs:
         assert all(len(o.outputs[0].token_ids) > 0 for o in outs)
+    assert mode_counts.get(DistributedSamplingMode.TOPK_TOPP.value, 0) > 0
+    assert mode_counts.get(DistributedSamplingMode.PURE_TEMP.value, 0) > 0
+    assert mode_counts.get(DistributedSamplingMode.MIXED.value, 0) > 0
+    assert greedy_steps > 0
 
-    rank0_counts = mode_counts[0]
-    assert rank0_counts.get(DistributedSamplingMode.TOPK_TOPP.value, 0) > 0
-    assert rank0_counts.get(DistributedSamplingMode.PURE_TEMP.value, 0) > 0
-    assert rank0_counts.get(DistributedSamplingMode.MIXED.value, 0) > 0
-    assert greedy_steps[0] > 0
+
+def _flash_nucleus_candidates(worker) -> int | None:
+    head = worker.model_runner._flash_nucleus_head
+    return None if head is None else head.max_top_k
+
+
+def _sampling_compilations(worker) -> int:
+    """XLA programs compiled inside vocabulary-parallel sampling calls."""
+    return worker.model_runner.dist_compilations
+
+
+_TOP_K = SamplingParams(temperature=0.8, top_k=64, top_p=0.95, max_tokens=6)
+_PURE_TEMP = SamplingParams(temperature=1.0, max_tokens=6)
+_CANDIDATES = FlashNucleusMode.CANDIDATES.value
+_GUMBEL = FlashNucleusMode.GUMBEL.value
+
+
+def _flash_nucleus_cases(
+    max_top_k: int,
+) -> dict[str, tuple[list[SamplingParams], set[str]]]:
+    """Request batches in serving order, each with the FlashNucleus modes its
+    steps take; none means no step may reach FlashNucleus."""
+    wide_top_k = SamplingParams(temperature=0.8, top_k=max_top_k + 1, max_tokens=6)
+    return {
+        "greedy": ([SamplingParams(temperature=0.0, max_tokens=4)], set()),
+        "top_p": (
+            [SamplingParams(temperature=0.8, top_p=0.9, max_tokens=6)],
+            {_CANDIDATES},
+        ),
+        "top_k": ([_TOP_K], {_CANDIDATES}),
+        "pure_temp": ([_PURE_TEMP], {_GUMBEL}),
+        "top_k_and_pure_temp": ([_TOP_K, _PURE_TEMP], {_GUMBEL}),
+        "wide_top_k": ([wide_top_k], set()),
+        "logprobs": (
+            [SamplingParams(temperature=0.8, top_k=64, logprobs=1, max_tokens=6)],
+            set(),
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    ("tensor_parallel_size", "max_top_k"),
+    [
+        pytest.param(1, 80, marks=pytest.mark.tpu_test),
+        pytest.param(8, 160, marks=pytest.mark.multichip),
+    ],
+)
+def test_flash_nucleus_serves_each_request_kind_without_recompiling(
+    monkeypatch, tensor_parallel_size, max_top_k
+):
+    """Every step of each request kind takes the expected sampling path, and
+    FlashNucleus sampling compiles nothing after warmup."""
+    monkeypatch.setenv("VLLM_XLA_CHECK_RECOMPILATION", "1")
+    cases = _flash_nucleus_cases(max_top_k)
+
+    def serve(llm):
+        candidates = llm.collective_rpc(_flash_nucleus_candidates)
+        counts = {}
+        for name, (params, _) in cases.items():
+            prompts = ["Explain tensor parallelism in one sentence."] * len(params)
+            outputs = llm.generate(prompts, sampling_params=params)
+            assert all(len(o.outputs[0].token_ids) > 0 for o in outputs), name
+            counts[name] = llm.collective_rpc(_path_counts)[0]
+        return candidates, llm.collective_rpc(_sampling_compilations), counts
+
+    candidates, compilations, counts = _with_engine(
+        monkeypatch, tensor_parallel_size, "flash_nucleus", serve
+    )
+
+    assert candidates == [max_top_k] * tensor_parallel_size
+    assert compilations == [0] * tensor_parallel_size
+    mode_counts, greedy_steps = {}, 0
+    for name, (params, modes) in cases.items():
+        new_mode_counts, new_greedy_steps = counts[name]
+        grown = {
+            key
+            for key, count in new_mode_counts.items()
+            if count > mode_counts.get(key, 0)
+        }
+        if len(params) > 1:
+            # A step that holds only the top-k request needs no Gumbel draw.
+            grown.discard(_CANDIDATES)
+        assert grown == modes, name
+        assert (new_greedy_steps > greedy_steps) == (name == "greedy"), name
+        mode_counts, greedy_steps = new_mode_counts, new_greedy_steps
