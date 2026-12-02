@@ -31,6 +31,7 @@ from jax import lax
 
 from vllm_torchtpu.kernels.flash_nucleus.common import (
     INT32_MAX,
+    LANE_WIDTH,
     FlashNucleusConfig,
     GumbelWinner,
     Sample,
@@ -41,8 +42,15 @@ from vllm_torchtpu.kernels.flash_nucleus.common import (
     project_logits,
 )
 from vllm_torchtpu.kernels.flash_nucleus.fallback import exact_fallback
+from vllm_torchtpu.kernels.flash_nucleus.pallas_kernel import (
+    is_pallas_supported,
+    shard_monoid_pallas,
+)
 from vllm_torchtpu.kernels.flash_nucleus.sampler import sample_certified
 from vllm_torchtpu.kernels.flash_nucleus.xla_monoid import shard_monoid_xla
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def _shard_monoid(
@@ -54,6 +62,28 @@ def _shard_monoid(
     num_padding: jax.Array,
     config: FlashNucleusConfig,
 ) -> ShardMonoid:
+    """Reduces this shard's logits with the Pallas kernel where it applies."""
+    if jax.default_backend() == "tpu":
+        if is_pallas_supported(x.dtype, weight.dtype, x.shape[1]):
+            return shard_monoid_pallas(
+                x,
+                weight,
+                inv_temp,
+                params.seed0,
+                params.seed1,
+                vocab_start,
+                num_padding,
+                config=config,
+            )
+        logger.warning_once(
+            "FlashNucleus: the fused Pallas kernel needs bfloat16 or float32 "
+            "operands and a hidden size that is a multiple of %d, got x %s %s and "
+            "weight %s; using the XLA path, which writes the shard logits to HBM.",
+            LANE_WIDTH,
+            x.dtype,
+            x.shape,
+            weight.dtype,
+        )
     return shard_monoid_xla(
         project_logits(x, weight, config),
         inv_temp,
