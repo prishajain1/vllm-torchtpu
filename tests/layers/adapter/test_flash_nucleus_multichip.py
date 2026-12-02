@@ -18,6 +18,7 @@ is exact against the logits vLLM's ``LogitsProcessor`` gathers across TP."""
 from __future__ import annotations
 
 import argparse
+import itertools
 import sys
 from pathlib import Path
 
@@ -31,6 +32,8 @@ VOCAB = 2000  # padded to 2048: eight shards of 256, the last with 48 padding ro
 ROWS = 8
 # Tied for the greedy row, on shards 2 and 5; the lower id must win.
 TIED_TOKENS = (700, 1500)
+# The LM head keeps bfloat16 logits, or casts them up through head_dtype.
+HEAD_DTYPES = (None, "float32")
 LAUNCH_TIMEOUT_SECONDS = 480
 
 
@@ -58,31 +61,37 @@ def _check(rank: int) -> dict:
     hidden_states[0] = 1.0
     for token in TIED_TOKENS:
         table[token] = 1.0
-    owner = make_owner(table, soft_cap=30.0, scale=0.9, disable_tp=False).to("tpu")
-    head = flash_nucleus.resolve_head(owner, torch.bfloat16)
-    assert isinstance(head, FlashNucleusHead) and head.tp_size == WORLD_SIZE, head
-    flash_nucleus.build_ops(head)
 
     temperatures = torch.tensor([0.0, 1.0, 0.5, 0.25, 1.0, 2.0, 0.5, 1.0])
     # Row 6 asks for more than the candidates the ranks exchange.
     top_k = torch.tensor([0, 0, 5, 40, VOCAB, 0, 1500, 1], dtype=torch.int32)
     top_p = torch.tensor([1.0, 1.0, 1.0, 0.9, 0.5, 0.95, 0.9, 1.0])
-    gen = torch.Generator().manual_seed(11)
-    u = torch.rand((ROWS, flash_nucleus.rng_width(head)), generator=gen)
     need_rank = torch.ones(ROWS, dtype=torch.bool)
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-    def full_logits(hidden_states):
-        return owner.logits_processor(owner.lm_head, hidden_states)
-
-    logits = full_logits(hidden_states.to("tpu")).cpu().float()
-    assert logits.shape == (ROWS, VOCAB)
-
     tokens = {}
-    for mode in FlashNucleusMode:
+    for head_dtype, mode in itertools.product(HEAD_DTYPES, FlashNucleusMode):
+        owner = make_owner(
+            table,
+            head_dtype=head_dtype and getattr(torch, head_dtype),
+            soft_cap=30.0,
+            scale=0.9,
+            disable_tp=False,
+        ).to("tpu")
+        head = flash_nucleus.resolve_head(owner, torch.bfloat16)
+        assert isinstance(head, FlashNucleusHead) and head.tp_size == WORLD_SIZE, head
+        flash_nucleus.build_ops(head)
+        gen = torch.Generator().manual_seed(11)
+        u = torch.rand((ROWS, flash_nucleus.rng_width(head)), generator=gen)
 
         @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-        def run(*tensors, mode=mode):
+        def full_logits(hidden_states, owner=owner):
+            return owner.logits_processor(owner.lm_head, hidden_states)
+
+        logits = full_logits(hidden_states.to("tpu")).cpu().float()
+        assert logits.shape == (ROWS, VOCAB)
+
+        @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+        def run(*tensors, owner=owner, head=head, mode=mode):
             return flash_nucleus.sample(owner, head, mode, *tensors)
 
         out = run(
@@ -98,7 +107,7 @@ def _check(rank: int) -> dict:
             out.logprobs.logprobs.cpu()[:, 0],
             out.logprobs.selected_token_ranks.cpu(),
         )
-        tokens[mode.value] = out.token_ids.cpu()[:, 0].tolist()
+        tokens[f"{head_dtype}/{mode.value}"] = out.token_ids.cpu()[:, 0].tolist()
     return tokens
 
 
@@ -122,10 +131,11 @@ def test_flash_nucleus_is_exact_on_a_tensor_parallel_head(tmp_path):
         result["check"]
         for result in read_worker_results(tmp_path, WORLD_SIZE, completed)
     ]
-    for mode in FlashNucleusMode:
-        tokens = checks[0][mode.value]
+    for head_dtype, mode in itertools.product(HEAD_DTYPES, FlashNucleusMode):
+        key = f"{head_dtype}/{mode.value}"
+        tokens = checks[0][key]
         assert tokens[0] == min(TIED_TOKENS)
-        assert all(check[mode.value] == tokens for check in checks)
+        assert all(check[key] == tokens for check in checks)
 
 
 if __name__ == "__main__":
