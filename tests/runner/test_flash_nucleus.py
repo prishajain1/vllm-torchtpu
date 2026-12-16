@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm import SamplingParams
+from vllm.v1.outputs import LogprobsTensors
 
 from tests.layers.adapter.flash_nucleus_test_utils import (
     HIDDEN,
@@ -36,7 +37,7 @@ from vllm_torchtpu.layers.adapter.sample.flash_nucleus import (
     FlashNucleusMode,
     FlashNucleusSample,
 )
-from vllm_torchtpu.runner import flash_nucleus
+from vllm_torchtpu.runner import flash_nucleus, token_id_logprobs
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 VOCAB = 2000
@@ -153,8 +154,13 @@ def test_init_warns_once_and_returns_none(
     assert reason in messages[0]
 
 
-def _sampling_batch(*params: SamplingParams):
-    input_batch, _ = _make_batch(*params, vocab_size=VOCAB)
+def _sampling_batch(*params: SamplingParams, logprobs: tuple[str, ...] = ()):
+    """A batch of requests ``r0, r1, ...``; those in ``logprobs`` ask for the
+    sampled token's logprob."""
+    input_batch, _ = _make_batch(
+        *params, max_num_logprobs=0 if logprobs else None, vocab_size=VOCAB
+    )
+    input_batch.num_logprobs = dict.fromkeys(logprobs, 0)
     return input_batch
 
 
@@ -178,7 +184,56 @@ def chunk(monkeypatch):
 
 
 def _sample(chunk, mode, generator=None):
-    return chunk.runner._sample_distributed(chunk.hidden_states, mode, 1, 3, generator)
+    tokens, logprobs = chunk.runner._sample_distributed(
+        chunk.hidden_states, mode, 1, 3, generator
+    )
+    assert logprobs is None
+    return tokens
+
+
+def test_sample_chunk_returns_logprobs_with_exact_ranks_for_requests_that_asked(
+    chunk,
+):
+    chunk.runner.input_batch = _sampling_batch(
+        SamplingParams(temperature=1.0),
+        SamplingParams(temperature=1.0, top_k=40),
+        SamplingParams(temperature=0.0),
+        logprobs=("r2",),
+    )
+
+    tokens, logprobs = chunk.runner._sample_distributed(
+        chunk.hidden_states, FlashNucleusMode.CANDIDATES, 1, 3, None
+    )
+
+    (call,) = chunk.runner.calls
+    assert call.need_rank.tolist() == [False, True, False, False]
+    assert logprobs is call.out.logprobs
+    assert torch.equal(logprobs.logprob_token_ids, tokens.to(torch.int32))
+    assert_exact_sample(
+        chunk.logits[1:2],
+        torch.tensor([0.0]),
+        torch.tensor([0]),
+        torch.tensor([1.0]),
+        tokens[1:2, 0],
+        logprobs.logprobs[1:2, 0],
+        logprobs.selected_token_ranks[1:2],
+    )
+
+
+def test_chunk_logprobs_come_from_the_sampler_or_the_full_logits():
+    runner = object.__new__(TPUModelRunner)
+    runner.gather_logprobs = lambda logits, tokens: ("gathered", logits, tokens)
+    sampled = LogprobsTensors(torch.zeros(1), torch.zeros(1), torch.zeros(1))
+    logits, tokens = torch.zeros((1, 4)), torch.zeros((1, 1))
+
+    step = dict(cur_start_idx=0, num_reqs=1, plan=token_id_logprobs.StepPlan())
+
+    assert runner._chunk_logprobs(sampled, tokens, **step) is sampled
+    assert runner._chunk_logprobs(logits, tokens, **step) == (
+        "gathered",
+        logits,
+        tokens,
+    )
 
 
 def test_sample_chunk_pads_the_bucket_with_greedy_rows(chunk):
@@ -302,7 +357,8 @@ def test_compiled_sampling_is_exact_and_warmed_by_precompile_on_tpu():
         SamplingParams(temperature=1.0, top_p=0.9),
         SamplingParams(temperature=1.5),
     ]
-    runner.input_batch = _sampling_batch(*params)
+    requests = tuple(f"r{i}" for i in range(len(params)))
+    runner.input_batch = _sampling_batch(*params, logprobs=requests)
     generator = runner._get_sampling_generator()
     padding = BUCKET - len(params)
     temperatures = torch.tensor([p.temperature for p in params] + [0.0] * padding)
@@ -311,28 +367,27 @@ def test_compiled_sampling_is_exact_and_warmed_by_precompile_on_tpu():
 
     flash_nucleus.precompile(runner)
     graphs = len(torch.tpu._get_cache_stats().per_entry_stats)
-    tokens = {
+    samples = {
         mode: runner._sample_distributed(hidden_states, mode, 0, len(params), generator)
         for mode in FlashNucleusMode
     }
     assert len(torch.tpu._get_cache_stats().per_entry_stats) == graphs
 
-    for mode_tokens in tokens.values():
-        mode_tokens = mode_tokens.cpu()
-        assert mode_tokens.shape == (BUCKET, 1) and mode_tokens.dtype == torch.int64
-        token_logits = logits.gather(1, mode_tokens)
-        inv_temp = torch.where(temperatures <= 1e-5, 1.0, 1.0 / temperatures)
+    for tokens, logprobs in samples.values():
+        tokens = tokens.cpu()
+        assert tokens.shape == (BUCKET, 1) and tokens.dtype == torch.int64
+        assert torch.equal(logprobs.logprob_token_ids.cpu(), tokens.to(torch.int32))
+        # The padding rows did not ask for a rank; check them as greedy rows.
+        ranks = logprobs.selected_token_ranks.cpu()
+        ranks[len(params) :] = 1
         assert_exact_sample(
             logits,
             temperatures,
             top_k,
             top_p,
-            mode_tokens[:, 0],
-            # Log-probs and ranks are not returned, so pass the exact ones.
-            (logits.double() * inv_temp[:, None])
-            .log_softmax(dim=-1)
-            .gather(1, mode_tokens)[:, 0],
-            (logits >= token_logits).sum(dim=-1),
+            tokens[:, 0],
+            logprobs.logprobs.cpu()[:, 0],
+            ranks,
         )
 
 
