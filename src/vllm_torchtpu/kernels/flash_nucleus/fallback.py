@@ -35,7 +35,7 @@ from vllm_torchtpu.kernels.flash_nucleus.common import (
 )
 from vllm_torchtpu.kernels.flash_nucleus.sampler import CertifiedSample
 
-# Rows per chunk: bounds the materialized logits to [8, vocab] float32.
+# Rows per chunk: bounds the materialized logits to [8, global vocab] float32.
 FALLBACK_CHUNK_ROWS = 8
 # Keys the fallback's Threefry stream apart from the single-pass Gumbel draw.
 _SEED_SALT = 0x9E3779B9

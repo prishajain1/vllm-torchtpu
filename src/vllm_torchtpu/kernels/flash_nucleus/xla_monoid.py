@@ -11,10 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shard monoid computed by XLA from materialized shard logits.
-
-Used off TPU and for shapes the Pallas kernel does not support.
-"""
+"""Shard monoid computed by XLA from materialized shard logits."""
 
 from __future__ import annotations
 

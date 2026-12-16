@@ -34,14 +34,16 @@ from vllm_torchtpu.kernels.flash_nucleus import (
     flash_nucleus_sample,
 )
 
-CONFIG = FlashNucleusConfig(
-    weight_transposed=False, logit_dtype=jnp.float32, with_gumbel=True
-)
 TP_AXIS = "tp"
 
 
 def sample_sharded(batch: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     tp, shard_vocab, hidden = batch["weight"].shape
+    config = FlashNucleusConfig(
+        weight_transposed=False,
+        logit_dtype=jnp.float32,
+        with_gumbel=bool(batch["with_gumbel"]),
+    )
     mesh = Mesh(np.array(jax.devices("cpu")[:tp]), (TP_AXIS,))
 
     def per_shard(x, weight, params, u_cand, vocab_start, num_padding):
@@ -52,7 +54,7 @@ def sample_sharded(batch: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
             u_cand,
             vocab_start[0],
             num_padding[0],
-            config=CONFIG,
+            config=config,
             tp_axis_name=TP_AXIS,
         )
 

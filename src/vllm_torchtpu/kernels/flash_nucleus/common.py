@@ -107,10 +107,18 @@ class ShardMonoid(NamedTuple):
 
 
 class Sample(NamedTuple):
-    tokens: jax.Array  # [batch] int32
-    log_probs: jax.Array  # [batch] float32, log softmax(logits / T)[token]
-    ranks: jax.Array  # [batch] int32, count of logits >= the token's logit
-    certified: jax.Array  # [batch] bool, the row was sampled in the single pass
+    """Sampled token per row, each field ``[batch]``.
+
+    ``certified`` is False for the rows that were resampled from full logits
+    because the single pass could not prove its draw exact.
+    """
+
+    tokens: jax.Array  # int32
+    log_probs: jax.Array  # float32, log softmax(logits / T)[token]
+    # int32, count of logits >= the token's logit. Exact where ``need_rank``
+    # is set; elsewhere it may miss dropped logits and is a lower bound.
+    ranks: jax.Array
+    certified: jax.Array  # bool
 
 
 def inverse_temperature(temperatures: jax.Array) -> jax.Array:
@@ -183,7 +191,11 @@ def round_to_dtype(z: jax.Array, dtype: DTypeLike) -> jax.Array:
 def lm_head_matmul(
     x: jax.Array, weight: jax.Array, *, weight_transposed: bool
 ) -> jax.Array:
-    """``x @ weight.T`` accumulated in float32."""
+    """LM-head logits accumulated in float32.
+
+    ``x @ weight.T`` for a ``[vocab, hidden]`` weight, ``x @ weight`` for a
+    transposed ``[hidden, vocab]`` one.
+    """
     dims = (((1,), (0,)), ((), ())) if weight_transposed else (((1,), (1,)), ((), ()))
     if x.dtype == jnp.float32 or weight.dtype == jnp.float32:
         # The default MXU precision truncates float32 operands to bfloat16.

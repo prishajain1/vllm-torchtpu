@@ -48,6 +48,7 @@ from vllm_torchtpu.kernels.flash_nucleus import (
     common,
     flash_nucleus_sample,
     num_candidates,
+    sampler,
 )
 
 FP32 = FlashNucleusConfig(weight_transposed=False, logit_dtype=jnp.float32)
@@ -340,6 +341,40 @@ def test_top_p_prefix_whose_float32_mass_equals_top_p_is_enough():
     assert set(sample.tokens.tolist()) == {7}
 
 
+@pytest.mark.parametrize("margins_below, certified", [(0.5, False), (2.0, True)])
+def test_top_p_is_certified_only_with_a_margin_of_candidate_mass(
+    margins_below, certified
+):
+    """float32 sums may overstate the candidate mass, so reaching ``top_p``
+    exactly is not enough to certify."""
+    logits = peaked(OVERFLOW)
+    _, mass = certificate_mass(logits, 1.0, FP32.k_lane)
+    case = Case(logits, top_p=mass - margins_below * sampler.CERT_PROB_MARGIN)
+
+    sample = draw(case, enumerate_candidates=True)
+
+    np.testing.assert_array_equal(sample.certified, certified)
+    assert_sampled_set(sample.tokens, case.reference())
+
+
+@pytest.mark.parametrize("config", [FP32, GUMBEL], ids=["plain", "gumbel"])
+@pytest.mark.parametrize("shard_vocab", [100, 4 * LANE_WIDTH])
+def test_shard_with_at_most_k_lane_tokens_per_lane_drops_nothing(shard_vocab, config):
+    num_tokens = shard_vocab - 10
+    logits = np.linspace(-3.0, 3.0, num_tokens, dtype=np.float32)
+    weight = np.full((shard_vocab, 1), PADDING_LOGIT, dtype=np.float32)
+    weight[:num_tokens, 0] = logits
+    x = np.ones((DRAWS, 1), dtype=np.float32)
+    params = sampling_params(np.random.default_rng(0), DRAWS, 0.7, 20, 0.9, True)
+    ref = reference(logits, np.float32(0.7), 20, 0.9)
+
+    sample = run_kernel(x, weight, params, config, num_tokens=num_tokens)
+
+    assert sample.certified.all()
+    assert_sampled_set(sample.tokens, ref)
+    assert_log_probs_and_ranks(sample, ref, sample.tokens)
+
+
 def test_fallback_top_k_treats_negative_zero_as_tied_with_zero():
     """A scale that underflows small negative logits yields ``-0.0`` logits."""
     config = dataclasses.replace(FP32, scale=1e-30)
@@ -623,7 +658,8 @@ def test_postprocess_logits_rounds_like_the_compiled_logits_processor(
 def test_postprocess_logits_matches_torch_logits_processor_ops(dtype, soft_cap, scale):
     """vLLM's LogitsProcessor ops in eager torch, for constants where eager and
     compiled rounding agree: a power-of-two cap and scale, or a lone scale
-    already rounded to the logits dtype."""
+    already rounded to the logits dtype. vLLM multiplies by the Python float;
+    the test rounds the scale first because 1.7 is not a bfloat16 value."""
     expected = torch.from_numpy(RAW_LOGITS).to(dtype)
     if soft_cap is not None:
         expected = expected / soft_cap
@@ -699,7 +735,15 @@ def test_candidate_counts(tp_size, k_lane, per_shard):
 # --- TP: the vocabulary sharded over host CPU devices ---
 
 TP_DRAWS = 256
-TP_LAYOUTS = [(2, False), (2, True), (4, False), (4, True)]
+# (tp, last shard is all padding, with_gumbel)
+TP_LAYOUTS = [
+    (2, False, True),
+    (2, True, True),
+    (4, False, True),
+    (4, True, True),
+    (2, False, False),
+    (4, True, False),
+]
 TP_RUNNER = pathlib.Path(__file__).with_name("flash_nucleus_tp_runner.py")
 _DEVICE_COUNT_FLAG = "--xla_force_host_platform_device_count"
 
@@ -771,7 +815,7 @@ def tp_logits(scenario: TpScenario, num_tokens: int) -> np.ndarray:
     return logits
 
 
-def tp_batch(tp: int, empty_last: bool) -> dict[str, np.ndarray]:
+def tp_batch(tp: int, empty_last: bool, with_gumbel: bool) -> dict[str, np.ndarray]:
     """Runner input: ``TP_DRAWS`` rows per scenario, in scenario order."""
     counts = tp_token_counts(tp, empty_last)
     scenarios = list(tp_scenarios(tp, empty_last).values())
@@ -797,25 +841,26 @@ def tp_batch(tp: int, empty_last: bool) -> dict[str, np.ndarray]:
         u_cand=rng.random((row_of.size, num_candidates(tp)), dtype=np.float32),
         vocab_start=starts.astype(np.int32),
         num_padding=(VOCAB - counts).astype(np.int32),
+        with_gumbel=np.bool_(with_gumbel),
     )
 
 
 @pytest.fixture(scope="module")
-def tp_samples(tmp_path_factory) -> dict[tuple[int, bool], Sample]:
+def tp_samples(tmp_path_factory) -> dict[tuple[int, bool, bool], Sample]:
     """Samples of every TP layout, computed by one child process.
 
     The number of host devices is fixed when JAX starts its CPU backend, and
     on a TPU host this process holds the chips, so TP needs a fresh process.
     """
     directory = tmp_path_factory.mktemp("flash_nucleus_tp")
-    for tp, empty_last in TP_LAYOUTS:
-        np.savez(directory / f"{tp}_{empty_last}.in.npz", **tp_batch(tp, empty_last))
+    for layout in TP_LAYOUTS:
+        np.savez(directory / f"{layout}.in.npz", **tp_batch(*layout))
     flags = [
         flag
         for flag in os.environ.get("XLA_FLAGS", "").split()
         if not flag.startswith(_DEVICE_COUNT_FLAG)
     ]
-    max_tp = max(tp for tp, _ in TP_LAYOUTS)
+    max_tp = max(tp for tp, _, _ in TP_LAYOUTS)
     env = dict(
         os.environ,
         JAX_PLATFORMS="cpu",
@@ -831,20 +876,23 @@ def tp_samples(tmp_path_factory) -> dict[tuple[int, bool], Sample]:
     )
     assert child.returncode == 0, child.stdout[-3000:] + child.stderr[-5000:]
     samples = {}
-    for tp, empty_last in TP_LAYOUTS:
-        with np.load(directory / f"{tp}_{empty_last}.out.npz") as out:
-            samples[tp, empty_last] = Sample(**out)
+    for layout in TP_LAYOUTS:
+        with np.load(directory / f"{layout}.out.npz") as out:
+            samples[layout] = Sample(**out)
     return samples
 
 
 @pytest.mark.parametrize("name", TP_SCENARIO_NAMES)
-@pytest.mark.parametrize("tp, empty_last", TP_LAYOUTS)
-def test_tp_sharded_sampling_matches_reference(tp_samples, tp, empty_last, name):
+@pytest.mark.parametrize("tp, empty_last, with_gumbel", TP_LAYOUTS)
+def test_tp_sharded_sampling_matches_reference(
+    tp_samples, tp, empty_last, with_gumbel, name
+):
     scenarios = tp_scenarios(tp, empty_last)
     scenario = scenarios[name]
     first_row = list(scenarios).index(name) * TP_DRAWS
     draws = slice(first_row, first_row + TP_DRAWS)
-    sample = Sample(*(field[draws] for field in tp_samples[tp, empty_last]))
+    samples = tp_samples[tp, empty_last, with_gumbel]
+    sample = Sample(*(field[draws] for field in samples))
     num_tokens = tp_token_counts(tp, empty_last).sum()
     ref = reference(
         tp_logits(scenario, num_tokens),
@@ -856,7 +904,11 @@ def test_tp_sharded_sampling_matches_reference(tp_samples, tp, empty_last, name)
     assert (sample.tokens < num_tokens).all()
     assert ref.support[sample.tokens].all()
     assert_log_probs_and_ranks(sample, ref, sample.tokens)
-    np.testing.assert_array_equal(sample.certified, scenario.certified)
+    # Pure temperature rows are sampled in the single pass only by its Gumbel
+    # draw.
+    pure_temperature = name == "gumbel_across_shards"
+    certified = scenario.certified and (with_gumbel or not pure_temperature)
+    np.testing.assert_array_equal(sample.certified, certified)
     if scenario.enumerable:
         assert_sampled_set(sample.tokens, ref)
         assert_distribution(sample.tokens, ref)
